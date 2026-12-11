@@ -2,5 +2,9 @@
 name = "payments-engine"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.99"
 
 [dependencies]
+csv = "1.4"
+serde = "1.0.230"
+thiserror = "2.0.21"
