@@ -31,7 +31,7 @@ pub fn run(
 ) -> Result<(), ::csv::Error> {
     let mut engine = Engine::new();
 
-    for transaction in csv::parse_transactions(input) {
+    for transaction in csv::parse_transactions(input)? {
         match transaction {
             Ok(transaction) => {
                 // We ignore the errors to not stop processing; the golden example
@@ -39,7 +39,10 @@ pub fn run(
                 let _ = engine.process(transaction);
             }
             Err(e) if e.is_io_error() => return Err(e),
-            Err(e) => writeln!(diagnostics, "Error parsing row: {e}")?,
+            Err(e) => {
+                // A report that cannot be written must not stop the run
+                let _ = writeln!(diagnostics, "Error parsing row: {e}");
+            }
         }
     }
 
@@ -72,6 +75,42 @@ mod tests {
         let diagnostics = String::from_utf8_lossy(&diagnostics);
         assert_eq!(diagnostics.lines().count(), 1);
         assert!(diagnostics.contains("refund"));
+    }
+
+    #[test]
+    fn a_failed_report_does_not_stop_the_run() {
+        struct Closed;
+
+        impl io::Write for Closed {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("closed"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let input = "type,client,tx,amount\nrefund,1,1,5\ndeposit,1,2,5\n".as_bytes();
+        let mut output = Vec::new();
+
+        let result = super::run(input, &mut output, Closed);
+
+        assert!(result.is_ok());
+        assert!(String::from_utf8_lossy(&output).contains("1,5,0,5,false"));
+    }
+
+    #[test]
+    fn a_damaged_header_fails_the_run() {
+        // With the columns in another order, a reader without its header
+        // would credit client 100
+        let input = b"type,tx,client,amount\xff\ndeposit,100,1,7\n".as_slice();
+        let mut output = Vec::new();
+
+        let result = super::run(input, &mut output, io::sink());
+
+        assert!(result.is_err());
+        assert!(output.is_empty());
     }
 
     #[test]

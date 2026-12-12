@@ -12,6 +12,8 @@ pub enum AmountError {
     TooPrecise,
     #[error("not an exact decimal number: {0}")]
     Inexact(#[from] rust_decimal::Error),
+    #[error("an amount cannot contain an underscore")]
+    Underscore,
 }
 
 /// A non-negative fixed precision number.
@@ -23,6 +25,11 @@ impl TryFrom<String> for Amount {
     type Error = AmountError;
 
     fn try_from(text: String) -> Result<Self, Self::Error> {
+        // `Decimal` would read it as a separator of digits
+        if text.contains('_') {
+            return Err(AmountError::Underscore);
+        }
+
         // `from_str` rounds a number with more digits than `Decimal` holds;
         // `from_str_exact` fails, so the precision check sees the real input
         Amount::try_from(Decimal::from_str_exact(&text)?)
@@ -165,6 +172,29 @@ mod tests {
     #[test]
     fn amount_rejects_a_negative_value() {
         assert!(matches!(amount("-0.0001"), Err(AmountError::Negative)));
+    }
+
+    #[test]
+    fn amount_reads_text_like_a_decimal() {
+        for (text, same) in [
+            ("1.50000", "1.5"),
+            ("10.0", "10"),
+            (".0", "0"),
+            (".5", "0.5"),
+        ] {
+            assert_eq!(
+                Amount::try_from(text.to_string()).unwrap(),
+                amount(same).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn amount_rejects_an_underscore() {
+        assert!(matches!(
+            Amount::try_from("1_000".to_string()),
+            Err(AmountError::Underscore)
+        ));
     }
 
     #[test]

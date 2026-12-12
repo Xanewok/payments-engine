@@ -104,22 +104,24 @@ impl From<(&ClientId, &Account)> for ClientAccount {
 /// Reads transactions lazily, one per CSV record.
 ///
 /// A record that is not a valid transaction yields an error and does not end
-/// the iteration. A failure to read `input` yields an error and ends it.
+/// the iteration. A failure to read `input` yields an error and ends it. A
+/// header that cannot be read is an error of the whole stream.
 pub fn parse_transactions(
     input: impl io::Read,
-) -> impl Iterator<Item = Result<super::Transaction, ::csv::Error>> {
+) -> Result<impl Iterator<Item = Result<super::Transaction, ::csv::Error>>, ::csv::Error> {
     let mut reader = ::csv::ReaderBuilder::new()
         .trim(::csv::Trim::All)
-        .flexible(true) // allow missing trailing comma in rows for `amount`
+        // allow missing trailing comma in rows for `amount`; fields past the
+        // header are ignored
+        .flexible(true)
         .from_reader(input);
 
-    // `into_deserialize` drops a failure to read the header, so read it here
-    let header_error = reader.headers().err();
+    // Without its header the reader would map the columns by position
+    reader.headers()?;
 
-    let rows = reader
+    Ok(reader
         .into_deserialize::<Transaction>()
-        .map(|row| row.map(Transaction::into_inner));
-    header_error.into_iter().map(Err).chain(rows)
+        .map(|row| row.map(Transaction::into_inner)))
 }
 
 /// Writes one CSV record per account, in the order given.
@@ -168,7 +170,7 @@ mod tests {
 
     /// Parses `rows` under the usual header, up to the first invalid row.
     fn parse(rows: &str) -> Result<Vec<crate::Transaction>, csv::Error> {
-        parse_transactions(format!("type,client,tx,amount\n{rows}").as_bytes()).collect()
+        parse_transactions(format!("type,client,tx,amount\n{rows}").as_bytes())?.collect()
     }
 
     #[test]
@@ -198,7 +200,7 @@ mod tests {
     #[test]
     fn accepts_spaces_and_a_missing_last_field() -> anyhow::Result<()> {
         let input = "type, client, tx, amount\n deposit , 3 , 9 , 1.50 \ndispute, 3, 9\n";
-        let parsed = parse_transactions(input.as_bytes()).collect::<Result<Vec<_>, _>>()?;
+        let parsed = parse_transactions(input.as_bytes())?.collect::<Result<Vec<_>, _>>()?;
 
         assert_eq!(parsed, vec![tx!(Deposit, 3, 9, "1.5"), tx!(Dispute, 3, 9)]);
 
@@ -220,11 +222,30 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_record_does_not_end_the_iteration() {
+    fn a_bad_record_does_not_end_the_iteration() -> anyhow::Result<()> {
         let input = "type,client,tx,amount\ndeposit,1,1,5\nrefund,1,2,5\ndeposit,1,3,5\n";
-        let parsed: Vec<_> = parse_transactions(input.as_bytes()).collect();
+        let parsed: Vec<_> = parse_transactions(input.as_bytes())?.collect();
 
         assert!(matches!(parsed.as_slice(), [Ok(_), Err(_), Ok(_)]));
+
+        Ok(())
+    }
+
+    struct Full;
+
+    impl io::Write for Full {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("full"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_write_is_an_error() {
+        assert!(write_accounts(Full, []).is_err());
     }
 
     #[test]

@@ -100,7 +100,8 @@ chargeback reverses the deposit, so it is final.
 The amounts are specified with up to four decimal places. We reject anything
 else rather than round it, since a ledger should not guess: a negative amount
 (a negative withdrawal would add funds) and an amount with more than four
-places. Trailing zeros (`1.50000`) carry no precision, so we accept them.
+places. Trailing zeros (`1.50000`) carry no precision, so we accept them (for
+every amount that `Decimal` can hold).
 
 For the same reason every balance is limited to
 ±7,922,816,251,426,433,759,354,395.0335. This is the largest value that
@@ -118,8 +119,8 @@ dispute row) points to a broken feed, so we skip it and report it on stderr.
 
 A well-formed transaction that the engine rejects (insufficient funds, an
 unknown transaction, a frozen account) is ordinary business, so we ignore it
-without a report. It did not happen, thus we do not record it and its ID can be
-sent again.
+without a report. It did not happen, thus we record nothing but an empty
+account for its client, and its ID can be sent again.
 
 ### Output
 
@@ -165,7 +166,7 @@ The tests (`cargo test`) come in three kinds:
 
 ## Efficiency
 
-Rows are streamed, so memory does not depend on the size of the file. What
+Rows are streamed, so the file itself is never held in memory. What
 stays in memory is one account per client and every accepted deposit and
 withdrawal: a deposit can be disputed at any later time, and a withdrawal is
 kept to detect a reused ID. For the full range of `u32` IDs this map would have
