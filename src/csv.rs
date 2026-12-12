@@ -1,7 +1,7 @@
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::{ClientId, TxId};
+use crate::{ClientId, TxId, core::Amount, engine::Account};
 
 /// Transaction type as written in CSV.
 /// Legal values are:
@@ -26,7 +26,7 @@ pub struct TransactionRow {
     pub r#type: TransactionType,
     pub client: ClientId,
     pub tx: TxId,
-    pub amount: Option<Decimal>,
+    pub amount: Option<Amount>,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -34,16 +34,22 @@ pub enum RowConversionError {
     #[error("missing amount field for transaction kind")]
     MissingTxAmount,
     #[error("unexpected amount field for transaction kind")]
-    UnexpectedAmount(Decimal),
+    UnexpectedAmount(Amount),
 }
 
 /// A newtype around [`Transaction`](super::Transaction) that deserializes from
-/// flexible CSV entries.
+/// CSV row entries.
 // Not implemented directly on the core type to not tightly-couple its
 // deserialization to CSV wire format
 #[derive(Deserialize, PartialEq, Debug)]
 #[serde(try_from = "TransactionRow")]
 pub struct Transaction(pub super::Transaction);
+
+impl Transaction {
+    pub fn into_inner(self) -> super::Transaction {
+        self.0
+    }
+}
 
 impl TryFrom<TransactionRow> for Transaction {
     type Error = RowConversionError;
@@ -71,12 +77,24 @@ impl TryFrom<TransactionRow> for Transaction {
 }
 
 #[derive(Debug, Serialize)]
-pub struct BalanceRow {
+pub struct ClientAccount {
     pub client: ClientId,
-    pub available: u64,
-    pub held: u64,
-    pub total: u64,
+    pub available: Decimal,
+    pub held: Decimal,
+    pub total: Decimal,
     pub locked: bool,
+}
+
+impl From<(ClientId, &Account)> for ClientAccount {
+    fn from((client, account): (ClientId, &Account)) -> Self {
+        ClientAccount {
+            client,
+            available: account.available(),
+            held: account.held(),
+            total: account.total(),
+            locked: account.locked(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -125,7 +143,7 @@ dispute, 2, 1
                 Transaction(crate::Transaction::Withdrawal {
                     client: ClientId(1),
                     tx: TxId(4),
-                    amount: Decimal::from_str("1.5").unwrap()
+                    amount: Decimal::from_str("1.5").unwrap().try_into().unwrap()
                 }),
                 Transaction(crate::Transaction::Withdrawal {
                     client: ClientId(2),

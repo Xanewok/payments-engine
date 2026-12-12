@@ -8,7 +8,7 @@ of clients accounts as CSV.
 ### Naming
 The *transactions* can be separated into two buckets: *transfers* and *disputes*.
 
-Input is defined a rows of these *transactions* but these are de facto transfer
+Input is defined as rows of these *transactions* but these are de facto transfer
 IDs:
 1. transfer rows use the transaction ID to define themselves
 2. dispute rows only use the transaction ID to refer to the transfers, while not
@@ -27,8 +27,7 @@ consistent from the accounting perspective to not process the same transaction
 twice.
 
 Thus, if we encounter a transfer with a previously processed ID, we ignore it.
-
-<!-- TODO: Implement integrity check for past transactions -->
+If the previously processed transaction is different but has the same ID, we error.
 
 ### Negative balance
 
@@ -42,3 +41,14 @@ can be disputed after indefinite amount of time, we must be able to support that
 This means, that the available balance can be negative as a result of a dispute
 (unless resolved; that can be possibly lead to a charge back), despite the fact
 that plain withdrawal cannot exceed the current amount.
+
+Disputing a withdrawal is nonsensical (available bigger than total), so we only
+support disputing a deposit.
+
+### Account locks
+
+It is reasonable to assume that a frozen account cannot effectively withdraw or
+deposit, so we disable that in that state.
+
+Moreover, there may be more disputed deposits if one was already flagged and
+verified, so it is possible to file more disputes even if an account is locked.

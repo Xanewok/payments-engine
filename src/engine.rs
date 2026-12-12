@@ -6,7 +6,7 @@ use crate::{ClientId, Transaction, TxId};
 
 #[derive(Default, Debug)]
 /// The client account - the balance available, held and whether it's locked.
-struct Account {
+pub struct Account {
     // Total funds available for trading (total - held)
     available: Decimal,
     /// The total funds that are held for dispute (total - available)
@@ -16,16 +16,24 @@ struct Account {
 }
 
 impl Account {
+    /// Total funds available for trading, staking etc.
     pub fn available(&self) -> Decimal {
         self.available
     }
 
+    /// The total funds that are held for dispute
     pub fn held(&self) -> Decimal {
         self.held
     }
 
+    /// Total funds available and including being held
     pub fn total(&self) -> Decimal {
         self.available + self.held
+    }
+
+    /// Whether the account is locked (transfers are frozen)
+    pub fn locked(&self) -> bool {
+        self.locked
     }
 }
 
@@ -51,11 +59,19 @@ pub enum Dispute {
     Finalized,
 }
 
+/// The main payment engine.
 #[derive(Default, Debug)]
 pub struct Engine {
     accounts: HashMap<ClientId, Account>,
     transactions: HashMap<TxId, Transaction>,
     disputes: HashMap<TxId, Dispute>,
+}
+
+impl Engine {
+    /// Returns current client accounts including their balance and state.
+    pub fn account_entries(&self) -> impl Iterator<Item = (&ClientId, &Account)> {
+        self.accounts.iter()
+    }
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -68,31 +84,47 @@ pub enum ProcessError {
     AccountFrozen,
     #[error("unknown transaction id")]
     UnknownTxId,
+    #[error("transaction id {tx} differs from processed one")]
+    TransactionNotIdentical { tx: TxId },
     #[error("dispute already finalized")]
     DisputeAlreadyFinalized,
     #[error("transaction not disputed")]
     NotDisputed,
-    #[error("not a transfer")]
-    NotTransfer,
+    #[error("not a deposit")]
+    NotDeposit,
+    #[error("client provided does not match one in a referred transaction")]
+    MismatchedClient,
 }
 
+/// Whether a transaction was processed freshly or was it processed before.
+#[derive(Debug, Clone, Copy)]
 pub enum Processed {
     Freshly,
     Previously,
 }
 
 impl Engine {
+    pub fn new() -> Engine {
+        Engine::default()
+    }
+
+    /// Processes a transaction.
+    ///
+    /// The transaction processing is idempotent - once a transaction with
+    /// a given ID is processed, attempting to process it again is a no-op.
     pub fn process(&mut self, tx: impl Into<Transaction>) -> Result<Processed, ProcessError> {
         let transaction = tx.into();
-        // TODO: Make sure the hash was the same to safely say that the same tx was processed
 
         // For previously unreferenced clients we always create a new record
         let account = self.accounts.entry(transaction.client()).or_default();
 
         match transaction {
-            Transaction::Deposit { client, tx, amount } => {
-                if self.transactions.contains_key(&tx) {
-                    return Ok(Processed::Previously);
+            Transaction::Deposit { tx, amount, .. } => {
+                // Idempotence: Treat the previously applied tx iff it's identical
+                match self.transactions.get(&tx) {
+                    Some(prev) if *prev == transaction => return Ok(Processed::Previously),
+                    Some(..) => return Err(ProcessError::TransactionNotIdentical { tx }),
+                    _ => {}
                 }
 
                 if account.locked {
@@ -101,15 +133,18 @@ impl Engine {
 
                 account.available = account
                     .available
-                    .checked_add(amount)
+                    .checked_add(amount.into())
                     .ok_or(ProcessError::Overflow)?;
 
                 // Booking only successful transactions
                 self.transactions.insert(tx, transaction);
             }
-            Transaction::Withdrawal { client, tx, amount } => {
-                if self.transactions.contains_key(&tx) {
-                    return Ok(Processed::Previously);
+            Transaction::Withdrawal { tx, amount, .. } => {
+                // Idempotence: Treat the previously applied tx iff it's identical
+                match self.transactions.get(&tx) {
+                    Some(prev) if *prev == transaction => return Ok(Processed::Previously),
+                    Some(..) => return Err(ProcessError::TransactionNotIdentical { tx }),
+                    _ => {}
                 }
 
                 if account.locked {
@@ -118,20 +153,25 @@ impl Engine {
 
                 // As specified, fail and don't change the total amount if sufficient
                 // available funds; this also works for negative balance.
-                if account.available < amount {
+                if account.available < amount.into() {
                     return Err(ProcessError::NotEnoughBalance);
                 }
 
-                account.available -= amount;
+                account.available -= Decimal::from(amount);
 
                 // Booking only successful transactions
                 self.transactions.insert(tx, transaction);
             }
-            Transaction::Dispute { client, tx } => {
+            Transaction::Dispute { tx, .. } => {
                 let dispute = self.disputes.get(&tx).copied();
 
-                if !self.transactions.contains_key(&tx) {
-                    return Err(ProcessError::UnknownTxId);
+                let orig_client = transaction.client();
+                let transaction = self
+                    .transactions
+                    .get(&tx)
+                    .ok_or(ProcessError::UnknownTxId)?;
+                if orig_client != transaction.client() {
+                    return Err(ProcessError::MismatchedClient);
                 }
 
                 match dispute {
@@ -139,8 +179,9 @@ impl Engine {
                     Some(Dispute::Finalized) => return Err(ProcessError::DisputeAlreadyFinalized),
                     None | Some(Dispute::Resolved) => {
                         let amount = transaction
-                            .credit_amount()
-                            .ok_or(ProcessError::NotTransfer)?;
+                            .deposit_amount()
+                            .ok_or(ProcessError::NotDeposit)?
+                            .into();
 
                         // NOTE: It's entirely possible that a disputed debit
                         // can exceed the current balance.
@@ -157,11 +198,16 @@ impl Engine {
                     }
                 }
             }
-            Transaction::Resolve { client, tx } => {
+            Transaction::Resolve { tx, .. } => {
                 let dispute = self.disputes.get(&tx).copied();
 
-                if !self.transactions.contains_key(&tx) {
-                    return Err(ProcessError::UnknownTxId);
+                let orig_client = transaction.client();
+                let transaction = self
+                    .transactions
+                    .get(&tx)
+                    .ok_or(ProcessError::UnknownTxId)?;
+                if orig_client != transaction.client() {
+                    return Err(ProcessError::MismatchedClient);
                 }
 
                 match dispute {
@@ -170,8 +216,9 @@ impl Engine {
                     None => return Err(ProcessError::NotDisputed),
                     Some(Dispute::Started) => {
                         let amount = transaction
-                            .credit_amount()
-                            .ok_or(ProcessError::NotTransfer)?;
+                            .deposit_amount()
+                            .ok_or(ProcessError::NotDeposit)?
+                            .into();
 
                         // Held balance is only modified in process and is only
                         // increased by a `Started` dispute, so it can't ever be
@@ -189,11 +236,16 @@ impl Engine {
                     }
                 }
             }
-            Transaction::Chargeback { client, tx } => {
+            Transaction::Chargeback { tx, .. } => {
                 let dispute = self.disputes.get(&tx).copied();
 
-                if !self.transactions.contains_key(&tx) {
-                    return Err(ProcessError::UnknownTxId);
+                let orig_client = transaction.client();
+                let transaction = self
+                    .transactions
+                    .get(&tx)
+                    .ok_or(ProcessError::UnknownTxId)?;
+                if orig_client != transaction.client() {
+                    return Err(ProcessError::MismatchedClient);
                 }
 
                 match dispute {
@@ -201,8 +253,9 @@ impl Engine {
                     None | Some(Dispute::Resolved) => return Err(ProcessError::NotDisputed),
                     Some(Dispute::Started) => {
                         let amount = transaction
-                            .credit_amount()
-                            .ok_or(ProcessError::NotTransfer)?;
+                            .deposit_amount()
+                            .ok_or(ProcessError::NotDeposit)?
+                            .into();
 
                         // Held balance is only modified in process and is only
                         // increased by a `Started` dispute, so it can't ever be
@@ -225,30 +278,31 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use std::assert_matches;
-
     use super::*;
 
+    macro_rules! tx {
+        ($kind:ident, $client:expr, $tx: expr, $amount: expr) => {
+            Transaction::$kind {
+                client: ($client).into(),
+                tx: ($tx).into(),
+                amount: ($amount).into(),
+            }
+        };
+    }
+
     #[test]
-    fn smoke_test() -> anyhow::Result<()> {
+    fn idempotent() -> anyhow::Result<()> {
         let mut engine = Engine::default();
 
-        macro_rules! tx {
-            ($kind:ident, $client:expr, $tx: expr, $amount: expr) => {
-                Transaction::$kind {
-                    client: ($client).into(),
-                    tx: ($tx).into(),
-                    amount: ($amount).into(),
-                }
-            };
-        }
-
         engine.process(tx!(Deposit, 1, 1, 1))?;
-        engine.process(tx!(Withdrawal, 1, 1, 1))?;
+        engine.process(tx!(Deposit, 1, 1, 1))?;
+        engine.process(tx!(Withdrawal, 1, 1, 1)).unwrap_err();
+        engine.process(tx!(Deposit, 2, 1, 1)).unwrap_err();
+        engine.process(tx!(Deposit, 1, 1, 3)).unwrap_err();
 
-        assert_matches!(
-            engine.accounts.get(&ClientId(1)).map(|c| c.available),
-            Some(value) if value == Decimal::ONE
+        assert_eq!(
+            engine.accounts.get(&ClientId(1)).unwrap().available,
+            Decimal::from(1)
         );
 
         Ok(())
