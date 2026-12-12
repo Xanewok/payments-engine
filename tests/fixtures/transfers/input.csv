@@ -1,0 +1,7 @@
+type, client, tx, amount
+deposit, 7, 10, 25.5
+deposit, 3, 11, 0.0001
+withdrawal, 7, 12, 5.25
+withdrawal, 3, 13, 1
+deposit, 3, 14, 4.9998
+withdrawal, 7, 15, 20.2501

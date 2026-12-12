@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+/// Payment engine and ledger.
+use std::collections::{BTreeMap, HashMap};
 
 use rust_decimal::Decimal;
 
 use crate::{ClientId, Transaction, TxId};
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone, PartialEq)]
 /// The client account - the balance available, held and whether it's locked.
 pub struct Account {
     // Total funds available for trading (total - held)
@@ -52,7 +53,7 @@ impl Account {
 ///    Started --> Finalized
 ///    Finalized --> [*]
 /// ```
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dispute {
     Started,
     Resolved,
@@ -62,7 +63,8 @@ pub enum Dispute {
 /// The main payment engine.
 #[derive(Default, Debug)]
 pub struct Engine {
-    accounts: HashMap<ClientId, Account>,
+    // Ordered, so that every run lists the accounts in the same order
+    accounts: BTreeMap<ClientId, Account>,
     transactions: HashMap<TxId, Transaction>,
     disputes: HashMap<TxId, Dispute>,
 }
@@ -71,6 +73,16 @@ impl Engine {
     /// Returns current client accounts including their balance and state.
     pub fn account_entries(&self) -> impl Iterator<Item = (&ClientId, &Account)> {
         self.accounts.iter()
+    }
+
+    /// Returns the account of a client, if any transaction named that client.
+    pub fn account(&self, client: ClientId) -> Option<&Account> {
+        self.accounts.get(&client)
+    }
+
+    /// Returns the dispute state of a transaction, if it was ever disputed.
+    pub fn dispute(&self, tx: TxId) -> Option<Dispute> {
+        self.disputes.get(&tx).copied()
     }
 }
 
@@ -162,15 +174,14 @@ impl Engine {
                 // Booking only successful transactions
                 self.transactions.insert(tx, transaction);
             }
-            Transaction::Dispute { tx, .. } => {
+            Transaction::Dispute { client, tx } => {
                 let dispute = self.disputes.get(&tx).copied();
 
-                let orig_client = transaction.client();
-                let transaction = self
+                let original = self
                     .transactions
                     .get(&tx)
                     .ok_or(ProcessError::UnknownTxId)?;
-                if orig_client != transaction.client() {
+                if original.client() != client {
                     return Err(ProcessError::MismatchedClient);
                 }
 
@@ -178,7 +189,7 @@ impl Engine {
                     Some(Dispute::Started) => return Ok(Processed::Previously),
                     Some(Dispute::Finalized) => return Err(ProcessError::DisputeAlreadyFinalized),
                     None | Some(Dispute::Resolved) => {
-                        let amount = transaction
+                        let amount = original
                             .deposit_amount()
                             .ok_or(ProcessError::NotDeposit)?
                             .into();
@@ -186,10 +197,10 @@ impl Engine {
                         // NOTE: It's entirely possible that a disputed debit
                         // can exceed the current balance.
                         #[rustfmt::skip]
-						let (available, held) = (
-							account.available.checked_sub(amount).ok_or(ProcessError::Overflow)?,
-							account.held.checked_add(amount).ok_or(ProcessError::Overflow)?
-						);
+                        let (available, held) = (
+                            account.available.checked_sub(amount).ok_or(ProcessError::Overflow)?,
+                            account.held.checked_add(amount).ok_or(ProcessError::Overflow)?
+                        );
                         // Make sure to change state in a lockstep, if no overflow errors
                         account.available = available;
                         account.held = held;
@@ -198,15 +209,14 @@ impl Engine {
                     }
                 }
             }
-            Transaction::Resolve { tx, .. } => {
+            Transaction::Resolve { client, tx } => {
                 let dispute = self.disputes.get(&tx).copied();
 
-                let orig_client = transaction.client();
-                let transaction = self
+                let original = self
                     .transactions
                     .get(&tx)
                     .ok_or(ProcessError::UnknownTxId)?;
-                if orig_client != transaction.client() {
+                if original.client() != client {
                     return Err(ProcessError::MismatchedClient);
                 }
 
@@ -215,7 +225,7 @@ impl Engine {
                     Some(Dispute::Finalized) => return Err(ProcessError::DisputeAlreadyFinalized),
                     None => return Err(ProcessError::NotDisputed),
                     Some(Dispute::Started) => {
-                        let amount = transaction
+                        let amount = original
                             .deposit_amount()
                             .ok_or(ProcessError::NotDeposit)?
                             .into();
@@ -224,10 +234,10 @@ impl Engine {
                         // increased by a `Started` dispute, so it can't ever be
                         // negative.
                         #[rustfmt::skip]
-						let (available, held) = (
-							account.available.checked_add(amount).ok_or(ProcessError::Overflow)?,
-							account.held.checked_sub(amount).ok_or(ProcessError::Overflow)?
-						);
+                        let (available, held) = (
+                            account.available.checked_add(amount).ok_or(ProcessError::Overflow)?,
+                            account.held.checked_sub(amount).ok_or(ProcessError::Overflow)?
+                        );
                         // Make sure to change state in a lockstep, if no overflow errors
                         account.available = available;
                         account.held = held;
@@ -236,15 +246,14 @@ impl Engine {
                     }
                 }
             }
-            Transaction::Chargeback { tx, .. } => {
+            Transaction::Chargeback { client, tx } => {
                 let dispute = self.disputes.get(&tx).copied();
 
-                let orig_client = transaction.client();
-                let transaction = self
+                let original = self
                     .transactions
                     .get(&tx)
                     .ok_or(ProcessError::UnknownTxId)?;
-                if orig_client != transaction.client() {
+                if original.client() != client {
                     return Err(ProcessError::MismatchedClient);
                 }
 
@@ -252,7 +261,7 @@ impl Engine {
                     Some(Dispute::Finalized) => return Ok(Processed::Previously),
                     None | Some(Dispute::Resolved) => return Err(ProcessError::NotDisputed),
                     Some(Dispute::Started) => {
-                        let amount = transaction
+                        let amount = original
                             .deposit_amount()
                             .ok_or(ProcessError::NotDeposit)?
                             .into();
@@ -301,8 +310,8 @@ mod tests {
         engine.process(tx!(Deposit, 1, 1, 3)).unwrap_err();
 
         assert_eq!(
-            engine.accounts.get(&ClientId(1)).unwrap().available,
-            Decimal::from(1)
+            engine.account(ClientId(1)).map(Account::available),
+            Some(Decimal::from(1))
         );
 
         Ok(())

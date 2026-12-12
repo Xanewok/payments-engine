@@ -1,3 +1,6 @@
+/// CSV parsing facilities.
+use std::io;
+
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -85,10 +88,10 @@ pub struct ClientAccount {
     pub locked: bool,
 }
 
-impl From<(ClientId, &Account)> for ClientAccount {
-    fn from((client, account): (ClientId, &Account)) -> Self {
+impl From<(&ClientId, &Account)> for ClientAccount {
+    fn from((client, account): (&ClientId, &Account)) -> Self {
         ClientAccount {
-            client,
+            client: *client,
             available: account.available(),
             held: account.held(),
             total: account.total(),
@@ -97,64 +100,149 @@ impl From<(ClientId, &Account)> for ClientAccount {
     }
 }
 
+/// Reads transactions lazily, one per CSV record.
+///
+/// A record that is not a valid transaction yields an error and does not end
+/// the iteration.
+pub fn parse_transactions(
+    input: impl io::Read,
+) -> impl Iterator<Item = Result<super::Transaction, ::csv::Error>> {
+    ::csv::ReaderBuilder::new()
+        .trim(::csv::Trim::All)
+        .flexible(true) // allow missing trailing comma in rows for `amount`
+        .from_reader(input)
+        .into_deserialize::<Transaction>()
+        .map(|row| row.map(Transaction::into_inner))
+}
+
+/// Writes one CSV record per account, in the order given.
+pub fn write_accounts(
+    output: impl io::Write,
+    accounts: impl IntoIterator<Item = ClientAccount>,
+) -> Result<(), ::csv::Error> {
+    let mut writer = ::csv::Writer::from_writer(output);
+    for account in accounts {
+        writer.serialize(account)?;
+    }
+    // `Drop` flushes too, but it cannot report a failed write
+    writer.flush()?;
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
-    use std::str::FromStr;
+
+    fn amount(text: &str) -> anyhow::Result<Amount> {
+        Ok(text.parse::<Decimal>()?.try_into()?)
+    }
+
+    // The form with an amount expands to `?`: use it in a test that returns a `Result`
+    macro_rules! tx {
+        ($kind:ident, $client:expr, $tx:expr) => {
+            crate::Transaction::$kind {
+                client: ClientId($client),
+                tx: TxId($tx),
+            }
+        };
+        ($kind:ident, $client:expr, $tx:expr, $amount:expr) => {
+            crate::Transaction::$kind {
+                client: ClientId($client),
+                tx: TxId($tx),
+                amount: amount($amount)?,
+            }
+        };
+    }
+
+    /// Parses `rows` under the usual header, up to the first invalid row.
+    fn parse(rows: &str) -> Result<Vec<crate::Transaction>, csv::Error> {
+        parse_transactions(format!("type,client,tx,amount\n{rows}").as_bytes()).collect()
+    }
 
     #[test]
-    fn smoke_test() {
-        let case: &str = "type, client, tx, amount
-deposit, 1, 1, 1.0
-deposit, 2, 2, 2.0
-deposit, 1, 3, 2.0
-withdrawal, 1, 4, 1.5
-withdrawal, 2, 5, 3.0
-dispute, 2, 1
-";
-
-        let mut reader = csv::ReaderBuilder::new()
-            .trim(csv::Trim::All)
-            .flexible(true) // allow missing trailing comma in rows for `amount`
-            .from_reader(Cursor::new(case));
-
-        let deserialized: Vec<super::Transaction> =
-            reader.deserialize().collect::<Result<Vec<_>, _>>().unwrap();
+    fn parses_every_kind() -> anyhow::Result<()> {
+        let parsed = parse(
+            "deposit,6,1,12.5\n\
+             withdrawal,6,2,0.0001\n\
+             dispute,6,1,\n\
+             resolve,6,1,\n\
+             chargeback,6,1,\n",
+        )?;
 
         assert_eq!(
-            deserialized,
+            parsed,
             vec![
-                Transaction(crate::Transaction::Deposit {
-                    client: ClientId(1),
-                    tx: TxId(1),
-                    amount: 1.into()
-                }),
-                Transaction(crate::Transaction::Deposit {
-                    client: ClientId(2),
-                    tx: TxId(2),
-                    amount: 2.into()
-                }),
-                Transaction(crate::Transaction::Deposit {
-                    client: ClientId(1),
-                    tx: TxId(3),
-                    amount: 2.into()
-                }),
-                Transaction(crate::Transaction::Withdrawal {
-                    client: ClientId(1),
-                    tx: TxId(4),
-                    amount: Decimal::from_str("1.5").unwrap().try_into().unwrap()
-                }),
-                Transaction(crate::Transaction::Withdrawal {
-                    client: ClientId(2),
-                    tx: TxId(5),
-                    amount: 3.into()
-                }),
-                Transaction(crate::Transaction::Dispute {
-                    client: ClientId(2),
-                    tx: TxId(1),
-                }),
+                tx!(Deposit, 6, 1, "12.5"),
+                tx!(Withdrawal, 6, 2, "0.0001"),
+                tx!(Dispute, 6, 1),
+                tx!(Resolve, 6, 1),
+                tx!(Chargeback, 6, 1),
             ]
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_spaces_and_a_missing_last_field() -> anyhow::Result<()> {
+        let input = "type, client, tx, amount\n deposit , 3 , 9 , 1.50 \ndispute, 3, 9\n";
+        let parsed = parse_transactions(input.as_bytes()).collect::<Result<Vec<_>, _>>()?;
+
+        assert_eq!(parsed, vec![tx!(Deposit, 3, 9, "1.5"), tx!(Dispute, 3, 9)]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_an_amount_on_the_wrong_kind_of_row() {
+        for (row, message) in [
+            ("deposit,1,1,", "missing amount"),
+            ("withdrawal,1,1", "missing amount"),
+            ("dispute,1,1,5", "unexpected amount"),
+            ("resolve,1,1,5", "unexpected amount"),
+            ("chargeback,1,1,5", "unexpected amount"),
+        ] {
+            let error = parse(row).unwrap_err().to_string();
+            assert!(error.contains(message), "{row}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_bad_record_does_not_end_the_iteration() {
+        let input = "type,client,tx,amount\ndeposit,1,1,5\nrefund,1,2,5\ndeposit,1,3,5\n";
+        let parsed: Vec<_> = parse_transactions(input.as_bytes()).collect();
+
+        assert!(matches!(parsed.as_slice(), [Ok(_), Err(_), Ok(_)]));
+    }
+
+    #[test]
+    fn writes_one_record_per_account() -> anyhow::Result<()> {
+        let accounts = [
+            ClientAccount {
+                client: ClientId(7),
+                available: "1.5".parse()?,
+                held: "2".parse()?,
+                total: "3.5".parse()?,
+                locked: false,
+            },
+            ClientAccount {
+                client: ClientId(3),
+                available: "-0.0001".parse()?,
+                held: "0".parse()?,
+                total: "-0.0001".parse()?,
+                locked: true,
+            },
+        ];
+
+        let mut output = Vec::new();
+        write_accounts(&mut output, accounts)?;
+
+        assert_eq!(
+            String::from_utf8(output)?,
+            "client,available,held,total,locked\n7,1.5,2,3.5,false\n3,-0.0001,0,-0.0001,true\n"
+        );
+
+        Ok(())
     }
 }

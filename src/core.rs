@@ -1,3 +1,4 @@
+/// Core types and definitions.
 use std::fmt;
 
 use rust_decimal::Decimal;
@@ -127,5 +128,35 @@ impl Transaction {
             | Transaction::Resolve { .. }
             | Transaction::Chargeback { .. } => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn amount(text: &str) -> Result<Amount, AmountError> {
+        Amount::try_from(text.parse::<Decimal>().unwrap())
+    }
+
+    #[test]
+    fn amount_accepts_zero_and_up_to_four_decimal_places() {
+        amount("0").unwrap();
+        amount("12.3456").unwrap();
+    }
+
+    #[test]
+    fn amount_ignores_trailing_zeros() {
+        assert_eq!(amount("1.50000").unwrap(), amount("1.5").unwrap());
+    }
+
+    #[test]
+    fn amount_rejects_a_negative_value() {
+        assert!(matches!(amount("-0.0001"), Err(AmountError::Negative)));
+    }
+
+    #[test]
+    fn amount_rejects_more_than_four_decimal_places() {
+        assert!(matches!(amount("0.00001"), Err(AmountError::TooPrecise)));
     }
 }
