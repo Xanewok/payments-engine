@@ -61,6 +61,20 @@ mod tests {
     }
 
     #[test]
+    fn only_a_row_that_does_not_parse_is_reported() {
+        // An unknown type, then a withdrawal that the engine rejects
+        let input = "type,client,tx,amount\nrefund,1,1,5\nwithdrawal,1,2,5\n".as_bytes();
+        let mut diagnostics = Vec::new();
+
+        let result = super::run(input, io::sink(), &mut diagnostics);
+
+        assert!(result.is_ok());
+        let diagnostics = String::from_utf8_lossy(&diagnostics);
+        assert_eq!(diagnostics.lines().count(), 1);
+        assert!(diagnostics.contains("refund"));
+    }
+
+    #[test]
     fn an_unreadable_input_fails_the_run() {
         let mut output = Vec::new();
 

@@ -10,12 +10,24 @@ pub enum AmountError {
     Negative,
     #[error("a given number is too precise (more than 4 digits)")]
     TooPrecise,
+    #[error("not an exact decimal number: {0}")]
+    Inexact(#[from] rust_decimal::Error),
 }
 
 /// A non-negative fixed precision number.
 #[derive(Debug, Clone, Copy, PartialEq, Hash, Deserialize)]
-#[serde(try_from = "Decimal")]
+#[serde(try_from = "String")]
 pub struct Amount(Decimal);
+
+impl TryFrom<String> for Amount {
+    type Error = AmountError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        // `from_str` rounds a number with more digits than `Decimal` holds;
+        // `from_str_exact` fails, so the precision check sees the real input
+        Amount::try_from(Decimal::from_str_exact(&text)?)
+    }
+}
 
 impl TryFrom<Decimal> for Amount {
     type Error = AmountError;
@@ -153,6 +165,17 @@ mod tests {
     #[test]
     fn amount_rejects_a_negative_value() {
         assert!(matches!(amount("-0.0001"), Err(AmountError::Negative)));
+    }
+
+    #[test]
+    fn amount_rejects_text_that_decimal_cannot_hold_exactly() {
+        for text in [
+            "1.00000000000000000000000000001",
+            "-0.00000000000000000000000000001",
+            "7922816251426433759354395.03354",
+        ] {
+            assert!(Amount::try_from(text.to_string()).is_err(), "{text}");
+        }
     }
 
     #[test]

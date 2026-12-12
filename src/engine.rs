@@ -194,8 +194,10 @@ impl Engine {
 
     /// Processes a transaction.
     ///
-    /// The transaction processing is idempotent - once a transaction with
-    /// a given ID is processed, attempting to process it again is a no-op.
+    /// The transaction processing is idempotent - once a deposit or withdrawal
+    /// with a given ID is applied, attempting to process it again is a no-op.
+    /// So is a dispute, resolve or chargeback that asks for the state its
+    /// dispute is already in.
     pub fn process(&mut self, transaction: Transaction) -> Result<Processed, ProcessError> {
         // The amount of the deposit that a dispute row names. Only the client
         // who made the deposit may dispute it
