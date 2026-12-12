@@ -3,6 +3,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ClientId, TxId};
 
+/// Transaction type as written in CSV.
+/// Legal values are:
+/// - `deposit`
+/// - `withdrawal`
+/// - `dispute`
+/// - `resolve`
+/// - `chargeback`
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum TransactionType {
@@ -13,6 +20,7 @@ pub enum TransactionType {
     Chargeback,
 }
 
+/// A CSV row denoting a transaction.
 #[derive(Debug, Deserialize, PartialEq)]
 pub struct TransactionRow {
     pub r#type: TransactionType,
@@ -99,32 +107,32 @@ dispute, 2, 1
         assert_eq!(
             deserialized,
             vec![
-                Transaction(super::super::Transaction::Deposit {
+                Transaction(crate::Transaction::Deposit {
                     client: ClientId(1),
                     tx: TxId(1),
                     amount: 1.into()
                 }),
-                Transaction(super::super::Transaction::Deposit {
+                Transaction(crate::Transaction::Deposit {
                     client: ClientId(2),
                     tx: TxId(2),
                     amount: 2.into()
                 }),
-                Transaction(super::super::Transaction::Deposit {
+                Transaction(crate::Transaction::Deposit {
                     client: ClientId(1),
                     tx: TxId(3),
                     amount: 2.into()
                 }),
-                Transaction(super::super::Transaction::Withdrawal {
+                Transaction(crate::Transaction::Withdrawal {
                     client: ClientId(1),
                     tx: TxId(4),
                     amount: Decimal::from_str("1.5").unwrap()
                 }),
-                Transaction(super::super::Transaction::Withdrawal {
+                Transaction(crate::Transaction::Withdrawal {
                     client: ClientId(2),
                     tx: TxId(5),
                     amount: 3.into()
                 }),
-                Transaction(super::super::Transaction::Dispute {
+                Transaction(crate::Transaction::Dispute {
                     client: ClientId(2),
                     tx: TxId(1),
                 }),

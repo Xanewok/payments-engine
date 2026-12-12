@@ -5,7 +5,9 @@ edition = "2024"
 rust-version = "1.99"
 
 [dependencies]
+anyhow = "1.0.105"
 csv = "1.4"
 rust_decimal = { version = "1.43.0", features = ["serde-str"] }
 serde = { version = "1.0.230", features = ["derive"] }
+serde_with = { version = "3.25.0", default-features = false, features = ["macros"] }
 thiserror = "2.0.21"
