@@ -1,4 +1,4 @@
-/// Core types and definitions.
+//! Core types and definitions.
 use std::fmt;
 
 use rust_decimal::Decimal;

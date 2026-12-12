@@ -1,4 +1,4 @@
-/// CSV parsing facilities.
+//! CSV parsing facilities.
 use std::io;
 
 use rust_decimal::Decimal;
@@ -92,9 +92,10 @@ impl From<(&ClientId, &Account)> for ClientAccount {
     fn from((client, account): (&ClientId, &Account)) -> Self {
         ClientAccount {
             client: *client,
-            available: account.available(),
-            held: account.held(),
-            total: account.total(),
+            // Normalized, so that a sum such as `0.5 + 0.5` is written as `1`
+            available: account.available().normalize(),
+            held: account.held().normalize(),
+            total: account.total().normalize(),
             locked: account.locked(),
         }
     }
@@ -103,16 +104,22 @@ impl From<(&ClientId, &Account)> for ClientAccount {
 /// Reads transactions lazily, one per CSV record.
 ///
 /// A record that is not a valid transaction yields an error and does not end
-/// the iteration.
+/// the iteration. A failure to read `input` yields an error and ends it.
 pub fn parse_transactions(
     input: impl io::Read,
 ) -> impl Iterator<Item = Result<super::Transaction, ::csv::Error>> {
-    ::csv::ReaderBuilder::new()
+    let mut reader = ::csv::ReaderBuilder::new()
         .trim(::csv::Trim::All)
         .flexible(true) // allow missing trailing comma in rows for `amount`
-        .from_reader(input)
+        .from_reader(input);
+
+    // `into_deserialize` drops a failure to read the header, so read it here
+    let header_error = reader.headers().err();
+
+    let rows = reader
         .into_deserialize::<Transaction>()
-        .map(|row| row.map(Transaction::into_inner))
+        .map(|row| row.map(Transaction::into_inner));
+    header_error.into_iter().map(Err).chain(rows)
 }
 
 /// Writes one CSV record per account, in the order given.
@@ -120,7 +127,11 @@ pub fn write_accounts(
     output: impl io::Write,
     accounts: impl IntoIterator<Item = ClientAccount>,
 ) -> Result<(), ::csv::Error> {
-    let mut writer = ::csv::Writer::from_writer(output);
+    let mut writer = ::csv::WriterBuilder::new()
+        .has_headers(false)
+        .from_writer(output);
+    // Written by hand, so that a result without accounts still has its header
+    writer.write_record(["client", "available", "held", "total", "locked"])?;
     for account in accounts {
         writer.serialize(account)?;
     }

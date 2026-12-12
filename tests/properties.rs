@@ -23,11 +23,16 @@ use proptest::prelude::*;
 const CLIENTS: RangeInclusive<u16> = 1..=2;
 const TX_IDS: RangeInclusive<u32> = 1..=5;
 
+// The largest number of ten-thousandths that `Decimal` holds exactly
+const MAX_UNITS: i128 = (1 << 96) - 1;
+
 fn amount() -> impl Strategy<Value = Amount> {
-    // Ten-thousandths of a unit: never negative, at most four decimal places
-    (0i64..=50_000).prop_filter_map("a valid amount", |units| {
-        Amount::try_from(Decimal::new(units, 4)).ok()
-    })
+    // In ten-thousandths of a unit. Mostly small amounts, so that withdrawals
+    // often succeed, and some near the largest exact balance
+    prop_oneof![4 => 0..=50_000i128, 1 => MAX_UNITS / 3..=MAX_UNITS]
+        .prop_filter_map("a valid amount", |units| {
+            Amount::try_from(Decimal::from_i128_with_scale(units, 4)).ok()
+        })
 }
 
 fn transaction() -> impl Strategy<Value = Transaction> {
@@ -101,6 +106,23 @@ proptest! {
 
             prop_assert!(!matches!(replay, Ok(Processed::Freshly)));
             prop_assert_eq!(accounts(&once), accounts(&twice));
+        }
+    }
+
+    /// No balance leaves the range in which four decimal places are exact.
+    #[test]
+    fn balances_stay_exact(transactions in transactions()) {
+        let limit = Decimal::from_i128_with_scale(MAX_UNITS, 4);
+        let mut engine = Engine::new();
+
+        for transaction in transactions {
+            let _ = engine.process(transaction);
+
+            for (_, account) in engine.account_entries() {
+                prop_assert!(account.available().abs() <= limit);
+                prop_assert!(Decimal::ZERO <= account.held() && account.held() <= limit);
+                prop_assert!(account.total().abs() <= limit);
+            }
         }
     }
 

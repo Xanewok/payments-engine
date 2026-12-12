@@ -1,18 +1,18 @@
-/// Payment engine and ledger.
+//! Payment engine and ledger.
+
 use std::collections::{BTreeMap, HashMap};
 
 use rust_decimal::Decimal;
 
 use crate::{ClientId, Transaction, TxId};
 
-#[derive(Default, Debug, Clone, PartialEq)]
 /// The client account - the balance available, held and whether it's locked.
+#[derive(Default, Debug, Clone, PartialEq)]
 pub struct Account {
-    // Total funds available for trading (total - held)
     available: Decimal,
-    /// The total funds that are held for dispute (total - available)
+    // Never negative: only a started dispute adds to it, and the resolve or
+    // the chargeback of that dispute takes the same amount away
     held: Decimal,
-    /// Whether the account is locked. An account is locked if a charge back occurs
     locked: bool,
 }
 
@@ -29,6 +29,7 @@ impl Account {
 
     /// Total funds available and including being held
     pub fn total(&self) -> Decimal {
+        // Exact and free of overflow: the total stays within `BALANCE_LIMIT`
         self.available + self.held
     }
 
@@ -36,12 +37,81 @@ impl Account {
     pub fn locked(&self) -> bool {
         self.locked
     }
+
+    fn deposit(&mut self, amount: Decimal) -> Result<(), ProcessError> {
+        if self.locked {
+            return Err(ProcessError::AccountFrozen);
+        }
+
+        // The total is a balance too, and it must stay within the limit
+        add(self.total(), amount)?;
+        self.available = add(self.available, amount)?;
+
+        Ok(())
+    }
+
+    fn withdraw(&mut self, amount: Decimal) -> Result<(), ProcessError> {
+        if self.locked {
+            return Err(ProcessError::AccountFrozen);
+        }
+
+        // This also rejects every withdrawal while the balance is negative
+        if self.available < amount {
+            return Err(ProcessError::NotEnoughBalance);
+        }
+
+        self.available -= amount;
+
+        Ok(())
+    }
+
+    fn hold(&mut self, amount: Decimal) -> Result<(), ProcessError> {
+        // NOTE: It's entirely possible that a disputed deposit
+        // can exceed the current balance.
+        let available = add(self.available, -amount)?;
+        let held = add(self.held, amount)?;
+
+        // Make sure to change state in a lockstep, if no overflow errors
+        (self.available, self.held) = (available, held);
+
+        Ok(())
+    }
+
+    fn release(&mut self, amount: Decimal) -> Result<(), ProcessError> {
+        let available = add(self.available, amount)?;
+        let held = add(self.held, -amount)?;
+
+        (self.available, self.held) = (available, held);
+
+        Ok(())
+    }
+
+    fn chargeback(&mut self, amount: Decimal) -> Result<(), ProcessError> {
+        self.held = add(self.held, -amount)?;
+        self.locked = true;
+
+        Ok(())
+    }
+}
+
+/// The largest balance at which four decimal places are exact: the whole
+/// 96-bit mantissa of [`Decimal`], read with a scale of four. Past it,
+/// `Decimal` arithmetic rounds decimal places away without an error.
+const BALANCE_LIMIT: Decimal = Decimal::from_parts(u32::MAX, u32::MAX, u32::MAX, false, 4);
+
+/// Changes a balance, which must stay within [`BALANCE_LIMIT`] on both sides
+/// of zero.
+fn add(balance: Decimal, change: Decimal) -> Result<Decimal, ProcessError> {
+    balance
+        .checked_add(change)
+        .filter(|balance| balance.abs() <= BALANCE_LIMIT)
+        .ok_or(ProcessError::Overflow)
 }
 
 /// Represents a dispute status for a transaction.
 ///
 /// A dispute can be started, holding the associated funds and released once
-/// resolved. A funds for a previously resolved transaction can be disputed again.
+/// resolved. The funds of a previously resolved transaction can be disputed again.
 /// However, a finalized dispute is final and freezes an account immediately
 /// after reverting the associated transaction.
 /// ```mermaid
@@ -65,6 +135,8 @@ pub enum Dispute {
 pub struct Engine {
     // Ordered, so that every run lists the accounts in the same order
     accounts: BTreeMap<ClientId, Account>,
+    // Accepted deposits and withdrawals: a later row with the same id is
+    // compared with these, and a dispute looks its deposit up here
     transactions: HashMap<TxId, Transaction>,
     disputes: HashMap<TxId, Dispute>,
 }
@@ -124,156 +196,81 @@ impl Engine {
     ///
     /// The transaction processing is idempotent - once a transaction with
     /// a given ID is processed, attempting to process it again is a no-op.
-    pub fn process(&mut self, tx: impl Into<Transaction>) -> Result<Processed, ProcessError> {
-        let transaction = tx.into();
+    pub fn process(&mut self, transaction: Transaction) -> Result<Processed, ProcessError> {
+        // The amount of the deposit that a dispute row names. Only the client
+        // who made the deposit may dispute it
+        let disputed_deposit = |client: ClientId, tx: TxId| {
+            let original = self.transactions.get(&tx);
+            let original = original.ok_or(ProcessError::UnknownTxId)?;
+
+            if original.client() != client {
+                return Err(ProcessError::MismatchedClient);
+            }
+
+            original.deposit_amount().ok_or(ProcessError::NotDeposit)
+        };
 
         // For previously unreferenced clients we always create a new record
         let account = self.accounts.entry(transaction.client()).or_default();
 
         match transaction {
             Transaction::Deposit { tx, amount, .. } => {
-                // Idempotence: Treat the previously applied tx iff it's identical
                 match self.transactions.get(&tx) {
                     Some(prev) if *prev == transaction => return Ok(Processed::Previously),
                     Some(..) => return Err(ProcessError::TransactionNotIdentical { tx }),
-                    _ => {}
+                    None => {}
                 }
 
-                if account.locked {
-                    return Err(ProcessError::AccountFrozen);
-                }
+                account.deposit(amount.into())?;
 
-                account.available = account
-                    .available
-                    .checked_add(amount.into())
-                    .ok_or(ProcessError::Overflow)?;
-
-                // Booking only successful transactions
                 self.transactions.insert(tx, transaction);
             }
             Transaction::Withdrawal { tx, amount, .. } => {
-                // Idempotence: Treat the previously applied tx iff it's identical
                 match self.transactions.get(&tx) {
                     Some(prev) if *prev == transaction => return Ok(Processed::Previously),
                     Some(..) => return Err(ProcessError::TransactionNotIdentical { tx }),
-                    _ => {}
+                    None => {}
                 }
 
-                if account.locked {
-                    return Err(ProcessError::AccountFrozen);
-                }
+                account.withdraw(amount.into())?;
 
-                // As specified, fail and don't change the total amount if sufficient
-                // available funds; this also works for negative balance.
-                if account.available < amount.into() {
-                    return Err(ProcessError::NotEnoughBalance);
-                }
-
-                account.available -= Decimal::from(amount);
-
-                // Booking only successful transactions
                 self.transactions.insert(tx, transaction);
             }
             Transaction::Dispute { client, tx } => {
-                let dispute = self.disputes.get(&tx).copied();
+                let amount = disputed_deposit(client, tx)?;
 
-                let original = self
-                    .transactions
-                    .get(&tx)
-                    .ok_or(ProcessError::UnknownTxId)?;
-                if original.client() != client {
-                    return Err(ProcessError::MismatchedClient);
-                }
-
-                match dispute {
+                match self.disputes.get(&tx) {
                     Some(Dispute::Started) => return Ok(Processed::Previously),
                     Some(Dispute::Finalized) => return Err(ProcessError::DisputeAlreadyFinalized),
                     None | Some(Dispute::Resolved) => {
-                        let amount = original
-                            .deposit_amount()
-                            .ok_or(ProcessError::NotDeposit)?
-                            .into();
-
-                        // NOTE: It's entirely possible that a disputed debit
-                        // can exceed the current balance.
-                        #[rustfmt::skip]
-                        let (available, held) = (
-                            account.available.checked_sub(amount).ok_or(ProcessError::Overflow)?,
-                            account.held.checked_add(amount).ok_or(ProcessError::Overflow)?
-                        );
-                        // Make sure to change state in a lockstep, if no overflow errors
-                        account.available = available;
-                        account.held = held;
+                        account.hold(amount.into())?;
 
                         self.disputes.insert(tx, Dispute::Started);
                     }
                 }
             }
             Transaction::Resolve { client, tx } => {
-                let dispute = self.disputes.get(&tx).copied();
+                let amount = disputed_deposit(client, tx)?;
 
-                let original = self
-                    .transactions
-                    .get(&tx)
-                    .ok_or(ProcessError::UnknownTxId)?;
-                if original.client() != client {
-                    return Err(ProcessError::MismatchedClient);
-                }
-
-                match dispute {
+                match self.disputes.get(&tx) {
                     Some(Dispute::Resolved) => return Ok(Processed::Previously),
                     Some(Dispute::Finalized) => return Err(ProcessError::DisputeAlreadyFinalized),
                     None => return Err(ProcessError::NotDisputed),
                     Some(Dispute::Started) => {
-                        let amount = original
-                            .deposit_amount()
-                            .ok_or(ProcessError::NotDeposit)?
-                            .into();
-
-                        // Held balance is only modified in process and is only
-                        // increased by a `Started` dispute, so it can't ever be
-                        // negative.
-                        #[rustfmt::skip]
-                        let (available, held) = (
-                            account.available.checked_add(amount).ok_or(ProcessError::Overflow)?,
-                            account.held.checked_sub(amount).ok_or(ProcessError::Overflow)?
-                        );
-                        // Make sure to change state in a lockstep, if no overflow errors
-                        account.available = available;
-                        account.held = held;
+                        account.release(amount.into())?;
 
                         self.disputes.insert(tx, Dispute::Resolved);
                     }
                 }
             }
             Transaction::Chargeback { client, tx } => {
-                let dispute = self.disputes.get(&tx).copied();
+                let amount = disputed_deposit(client, tx)?;
 
-                let original = self
-                    .transactions
-                    .get(&tx)
-                    .ok_or(ProcessError::UnknownTxId)?;
-                if original.client() != client {
-                    return Err(ProcessError::MismatchedClient);
-                }
-
-                match dispute {
+                match self.disputes.get(&tx) {
                     Some(Dispute::Finalized) => return Ok(Processed::Previously),
                     None | Some(Dispute::Resolved) => return Err(ProcessError::NotDisputed),
                     Some(Dispute::Started) => {
-                        let amount = original
-                            .deposit_amount()
-                            .ok_or(ProcessError::NotDeposit)?
-                            .into();
-
-                        // Held balance is only modified in process and is only
-                        // increased by a `Started` dispute, so it can't ever be
-                        // negative.
-                        account.held = account
-                            .held
-                            .checked_sub(amount)
-                            .ok_or(ProcessError::Overflow)?;
-                        account.locked = true;
+                        account.chargeback(amount.into())?;
 
                         self.disputes.insert(tx, Dispute::Finalized);
                     }

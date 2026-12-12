@@ -17,8 +17,9 @@ pub use core::{ClientId, Transaction, TxId};
 pub use engine::{Engine, ProcessError, Processed};
 
 /// Processes one CSV stream: reads transactions from `input`, writes the
-/// resulting accounts to `output` and reports every skipped record on
-/// `diagnostics`.
+/// resulting accounts to `output` and reports every record that does not
+/// parse on `diagnostics`. A transaction that the engine rejects is ignored
+/// without a report. A failure to read `input` ends the run with an error.
 ///
 /// This is one way to combine [`csv::parse_transactions`], [`Engine`] and
 /// [`csv::write_accounts`]; a different front end is free to combine them
@@ -37,10 +38,46 @@ pub fn run(
                 // shows that we're expected to do that and present a full output
                 let _ = engine.process(transaction);
             }
+            Err(e) if e.is_io_error() => return Err(e),
             Err(e) => writeln!(diagnostics, "Error parsing row: {e}")?,
         }
     }
 
     let accounts = engine.account_entries().map(csv::ClientAccount::from);
     csv::write_accounts(output, accounts)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Read};
+
+    /// An input that cannot be read, such as a directory.
+    struct Unreadable;
+
+    impl Read for Unreadable {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("unreadable"))
+        }
+    }
+
+    #[test]
+    fn an_unreadable_input_fails_the_run() {
+        let mut output = Vec::new();
+
+        let result = super::run(Unreadable, &mut output, io::sink());
+
+        assert!(result.is_err());
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn a_read_failure_after_valid_rows_fails_the_run() {
+        let input = "type,client,tx,amount\ndeposit,1,1,5\n".as_bytes();
+        let mut output = Vec::new();
+
+        let result = super::run(input.chain(Unreadable), &mut output, io::sink());
+
+        assert!(result.is_err());
+        assert!(output.is_empty());
+    }
 }
